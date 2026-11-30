@@ -7,7 +7,7 @@
   <key>CFBundleExecutable</key>
   <string>AcUsbHidQuirks</string>
   <key>CFBundleIdentifier</key>
-  <string>com.a64core.driver.AcUsbHidQuirks</string>
+  <string>org.a64core.driver.AcUsbHidQuirks</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
@@ -23,11 +23,11 @@
     <key>AcUsbHidDeviceQuirks</key>
     <dict>
       <key>CFBundleIdentifier</key>
-      <string>com.a64core.driver.AcUsbHidQuirks</string>
+      <string>org.a64core.driver.AcUsbHidQuirks</string>
       <key>IOClass</key>
       <string>AcUsbHidDeviceQuirks</string>
       <key>IOPersonalityPublisher</key>
-      <string>com.a64core.driver.AcUsbHidQuirks</string>
+      <string>org.a64core.driver.AcUsbHidQuirks</string>
       <key>IOProbeScore</key>
       <integer>9999</integer>
       <key>IOProviderClass</key>
@@ -40,13 +40,13 @@
     <key>AcUsbHidQuirks</key>
     <dict>
       <key>CFBundleIdentifier</key>
-      <string>com.a64core.driver.AcUsbHidQuirks</string>
+      <string>org.a64core.driver.AcUsbHidQuirks</string>
       <key>HIDDefaultBehavior</key>
       <string></string>
       <key>IOClass</key>
       <string>AcUsbHidQuirks</string>
       <key>IOPersonalityPublisher</key>
-      <string>com.a64core.driver.AcUsbHidQuirks</string>
+      <string>org.a64core.driver.AcUsbHidQuirks</string>
       <key>IOProbeScore</key>
       <integer>9999</integer>
       <key>IOProviderClass</key>
