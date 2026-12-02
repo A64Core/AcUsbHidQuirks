@@ -23,6 +23,32 @@ static constexpr const char *kRemoteWakeOverride = "kUSBRemoteWakeOverride";
 static constexpr SInt32      kMatchedProbeScore  = 200000;
 static constexpr size_t      kMaxBootArgLen      = 512u;
 static constexpr size_t      kMaxReportDescBytes = 16384u;
+static constexpr size_t      kMaxRawPtpReport    = 128u;
+
+// Runtime callPlatformFunction ABI exported by AcMultitouch (zero hard-linked dependency).
+static constexpr uint32_t    kAcMtApiVersion     = 1u;
+static constexpr const char *kAcMtServiceName    = "AcMultitouch";
+static constexpr const char *kAcMtFnAttachPtp    = "AcMtAttachPtpDevice";
+static constexpr const char *kAcMtFnHandleReport = "AcMtHandlePtpReport";
+static constexpr const char *kAcMtFnDetachPtp    = "AcMtDetachPtpDevice";
+
+struct AcMtPtpInitReport {
+  uint8_t reportId;
+  uint8_t value;
+};
+
+struct AcMtPtpAttachRequest {
+  uint32_t          version;
+  const uint8_t    *rawReportDesc;
+  size_t            rawReportDescLen;
+  uint8_t          *outStrippedDesc;
+  size_t            outStrippedCap;
+  size_t            outStrippedLen;
+  AcMtPtpInitReport initReports[2];
+  uint32_t          initReportCount;
+  uint8_t           inputReportId;
+  uint64_t          outHandle;
+};
 
 static ac_usbhid::QuirkRule gRules[ac_usbhid::kMaxQuirkRules];
 static size_t               gRuleCount  = 0u;
@@ -155,19 +181,20 @@ OSDefineMetaClassAndStructors (AcUsbHidDeviceQuirks, IOService)
 class AcUsbHidQuirks : public IOUSBHostHIDDevice {
 OSDeclareDefaultStructors (AcUsbHidQuirks)
 
-  private : uint32_t mQuirks = 0u;
-  uint16_t                          mVid            = 0u;
-  uint16_t                          mPid            = 0u;
-  uint8_t                           mIfNum          = 0u;
-  bool                              mInStart        = false;
-  mutable ac_usbhid::PtpDescriptorInfo mPtpInfo     = {};
-  ac_usbhid::PtpPointerTranslator   mPtpTranslator  = {};
-  IOBufferMemoryDescriptor         *mSynthReportBuf = nullptr;
-  uint32_t                          mPtpLogCount    = 0u;
-  uint32_t                          mOtherLogCount  = 0u;
+  private : uint32_t mQuirks                 = 0u;
+  uint16_t                  mVid             = 0u;
+  uint16_t                  mPid             = 0u;
+  uint8_t                   mIfNum           = 0u;
+  bool                      mInStart         = false;
+  mutable IOService        *mMtService       = nullptr;
+  mutable uint64_t          mMtHandle        = 0ULL;
+  mutable uint8_t           mPtpInputId      = 0u;
+  mutable uint32_t          mMtInitReportCnt = 0u;
+  mutable AcMtPtpInitReport mMtInitReports[2]{};
 
   bool resolveQuirks (IOService *provider);
-  void activatePtpMode ();
+  void activateDelegatedPtp ();
+  void detachMultitouch ();
 
 protected:
   virtual IOReturn setProtocol (uint16_t protocol) override;
@@ -233,18 +260,12 @@ AcUsbHidQuirks::start (IOService *provider)
 
   IOLog ("AcUsbHidQuirks: starting on %04x:%04x if=%u quirks=0x%08x\n", mVid, mPid, mIfNum, mQuirks);
 
-  if ((mQuirks & ac_usbhid::kQuirkPtpToPointer) != 0u) {
-    mPtpTranslator.Reset ();
-    if (mSynthReportBuf == nullptr) {
-      mSynthReportBuf = IOBufferMemoryDescriptor::withCapacity (ac_usbhid::kSynthPointerReportBytes, kIODirectionNone);
-    }
-  }
-
   mInStart = true;
   bool ok  = IOUSBHostHIDDevice::start (provider);
   mInStart = false;
 
   if (!ok) {
+    detachMultitouch ();
     IOLog ("AcUsbHidQuirks: super::start failed on %04x:%04x if=%u\n", mVid, mPid, mIfNum);
     return false;
   }
@@ -254,56 +275,56 @@ AcUsbHidQuirks::start (IOService *provider)
     IOLog ("AcUsbHidQuirks: post-start SET_IDLE(0) on %04x:%04x if=%u kr=0x%08x\n", mVid, mPid, mIfNum, kr);
   }
 
-  if (((mQuirks & ac_usbhid::kQuirkPtpToPointer) != 0u) && mPtpInfo.valid) {
-    activatePtpMode ();
+  if (mMtHandle != 0ULL) {
+    activateDelegatedPtp ();
   }
 
   return true;
 }
 
 void
-AcUsbHidQuirks::activatePtpMode ()
+AcUsbHidQuirks::activateDelegatedPtp ()
 {
-  if (mPtpInfo.hasInputMode) {
-    uint8_t payload[2] = {mPtpInfo.inputModeReportId, 0x03u}; // 0x03 = Precision Touchpad mode
+  for (uint32_t i = 0u; i < mMtInitReportCnt; i++) {
+    uint8_t                   payload[2] = {mMtInitReports[i].reportId, mMtInitReports[i].value};
     IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withBytes (payload, sizeof (payload), kIODirectionOut);
     if (md != nullptr) {
-      IOReturn kr = IOUSBHostHIDDevice::setReport (md, kIOHIDReportTypeFeature, mPtpInfo.inputModeReportId);
-      IOLog ("AcUsbHidQuirks: PTP SET_REPORT InputMode(id=0x%02x val=0x03) on %04x:%04x if=%u kr=0x%08x\n",
-             mPtpInfo.inputModeReportId, mVid, mPid, mIfNum, kr);
+      IOReturn kr = IOUSBHostHIDDevice::setReport (md, kIOHIDReportTypeFeature, mMtInitReports[i].reportId);
+      IOLog ("AcUsbHidQuirks: PTP SET_REPORT(id=0x%02x val=0x%02x) on %04x:%04x if=%u kr=0x%08x\n",
+             mMtInitReports[i].reportId, mMtInitReports[i].value, mVid, mPid, mIfNum, kr);
       md->release ();
     }
   }
-  if (mPtpInfo.hasSwitchReport) {
-    uint8_t bits = static_cast<uint8_t> ((1u << mPtpInfo.surfaceSwitchBit) | (1u << mPtpInfo.buttonSwitchBit));
-    uint8_t payload[2] = {mPtpInfo.switchReportId, bits};
-    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withBytes (payload, sizeof (payload), kIODirectionOut);
-    if (md != nullptr) {
-      IOReturn kr = IOUSBHostHIDDevice::setReport (md, kIOHIDReportTypeFeature, mPtpInfo.switchReportId);
-      IOLog ("AcUsbHidQuirks: PTP SET_REPORT Switch(id=0x%02x val=0x%02x) on %04x:%04x if=%u kr=0x%08x\n",
-             mPtpInfo.switchReportId, bits, mVid, mPid, mIfNum, kr);
-      md->release ();
-    }
+}
+
+void
+AcUsbHidQuirks::detachMultitouch ()
+{
+  if ((mMtService != nullptr) && (mMtHandle != 0ULL)) {
+    (void)mMtService->callPlatformFunction (kAcMtFnDetachPtp, false,
+                                            reinterpret_cast<void *> (static_cast<uintptr_t> (mMtHandle)), nullptr,
+                                            nullptr, nullptr);
+  }
+  mMtHandle        = 0ULL;
+  mMtInitReportCnt = 0u;
+  mPtpInputId      = 0u;
+  if (mMtService != nullptr) {
+    mMtService->release ();
+    mMtService = nullptr;
   }
 }
 
 void
 AcUsbHidQuirks::stop (IOService *provider)
 {
-  if (mSynthReportBuf != nullptr) {
-    mSynthReportBuf->release ();
-    mSynthReportBuf = nullptr;
-  }
+  detachMultitouch ();
   IOUSBHostHIDDevice::stop (provider);
 }
 
 void
 AcUsbHidQuirks::free ()
 {
-  if (mSynthReportBuf != nullptr) {
-    mSynthReportBuf->release ();
-    mSynthReportBuf = nullptr;
-  }
+  detachMultitouch ();
   IOUSBHostHIDDevice::free ();
 }
 
@@ -338,7 +359,7 @@ AcUsbHidQuirks::newReportDescriptor (IOMemoryDescriptor **descriptor) const
   if ((kr != kIOReturnSuccess) || (descriptor == nullptr) || (*descriptor == nullptr)) {
     return kr;
   }
-  if ((mQuirks & (ac_usbhid::kQuirkFixSignedLogMax | ac_usbhid::kQuirkPtpToPointer)) == 0u) {
+  if ((mQuirks & (ac_usbhid::kQuirkFixSignedLogMax | ac_usbhid::kQuirkDelegatePtp)) == 0u) {
     return kr;
   }
 
@@ -358,7 +379,6 @@ AcUsbHidQuirks::newReportDescriptor (IOMemoryDescriptor **descriptor) const
     return kr;
   }
 
-  // Worst case: every 2-byte 0x25 0xFF grows by 1 byte (< 1.5x) plus synthesized pointer collection (~80B).
   size_t   outCap = rawLen + (rawLen / 2u) + 128u;
   uint8_t *workA  = static_cast<uint8_t *> (IOMallocData (outCap));
   uint8_t *workB  = static_cast<uint8_t *> (IOMallocData (outCap));
@@ -390,23 +410,46 @@ AcUsbHidQuirks::newReportDescriptor (IOMemoryDescriptor **descriptor) const
     }
   }
 
-  if ((mQuirks & ac_usbhid::kQuirkPtpToPointer) != 0u) {
-    ac_usbhid::PtpDescriptorInfo ptp = {};
-    if (ac_usbhid::ParsePtpDescriptor (curBuf, curLen, &ptp) && ptp.valid) {
-      mPtpInfo = ptp;
-      size_t rewrittenLen = 0u;
-      if (ac_usbhid::RewritePtpToPointerDescriptor (curBuf, curLen, ptp, workB, outCap, &rewrittenLen) &&
-          (rewrittenLen > 0u)) {
-        IOLog ("AcUsbHidQuirks: PTP->Pointer rewrite on %04x:%04x if=%u inId=0x%02x slots=%u x=[%d..%d] y=[%d..%d] "
-               "modeId=0x%02x swId=0x%02x (%uB -> %uB)\n",
-               mVid, mPid, mIfNum, ptp.inputReportId, ptp.contactSlots, ptp.contacts[0].x.logMin,
-               ptp.contacts[0].x.logMax, ptp.contacts[0].y.logMin, ptp.contacts[0].y.logMax,
-               ptp.hasInputMode ? ptp.inputModeReportId : 0u, ptp.hasSwitchReport ? ptp.switchReportId : 0u,
-               static_cast<unsigned> (curLen), static_cast<unsigned> (rewrittenLen));
+  if (((mQuirks & ac_usbhid::kQuirkDelegatePtp) != 0u) && (mMtHandle == 0ULL)) {
+    OSDictionary *match = IOService::serviceMatching (kAcMtServiceName);
+    IOService    *mtSvc = nullptr;
+    if (match != nullptr) {
+      mtSvc = IOService::waitForMatchingService (match, 2000000000ULL);
+      match->release ();
+    }
+    if (mtSvc != nullptr) {
+      AcMtPtpAttachRequest req = {};
+      req.version              = kAcMtApiVersion;
+      req.rawReportDesc        = curBuf;
+      req.rawReportDescLen     = curLen;
+      req.outStrippedDesc      = workB;
+      req.outStrippedCap       = outCap;
+
+      IOReturn attachKr = mtSvc->callPlatformFunction (kAcMtFnAttachPtp, true, &req, nullptr, nullptr, nullptr);
+      if ((attachKr == kIOReturnSuccess) && (req.outHandle != 0ULL) && (req.outStrippedLen > 0u)) {
+        mMtService       = mtSvc;
+        mMtHandle        = req.outHandle;
+        mPtpInputId      = req.inputReportId;
+        mMtInitReportCnt = req.initReportCount;
+        for (uint32_t i = 0u; i < mMtInitReportCnt; i++) {
+          mMtInitReports[i] = req.initReports[i];
+        }
+        IOLog ("AcUsbHidQuirks: delegated PTP on %04x:%04x if=%u to AcMultitouch (inId=0x%02x %uB -> %uB)\n", mVid,
+               mPid, mIfNum, mPtpInputId, static_cast<unsigned> (curLen), static_cast<unsigned> (req.outStrippedLen));
         curBuf   = workB;
-        curLen   = rewrittenLen;
+        curLen   = req.outStrippedLen;
         modified = true;
+        mtSvc    = nullptr; // Ownership transferred to mMtService
+      } else if (attachKr != kIOReturnNotFound) {
+        IOLog ("AcUsbHidQuirks: AcMultitouch attach returned 0x%08x on %04x:%04x if=%u\n", attachKr, mVid, mPid,
+               mIfNum);
       }
+      if (mtSvc != nullptr) {
+        mtSvc->release ();
+      }
+    } else {
+      IOLog ("AcUsbHidQuirks: AcMultitouch service not found for PTP delegation on %04x:%04x if=%u\n", mVid, mPid,
+             mIfNum);
     }
   }
 
@@ -427,45 +470,19 @@ AcUsbHidQuirks::newReportDescriptor (IOMemoryDescriptor **descriptor) const
 IOReturn
 AcUsbHidQuirks::handleReport (IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options)
 {
-  if (((mQuirks & ac_usbhid::kQuirkPtpToPointer) != 0u) && mPtpInfo.valid && (reportType == kIOHIDReportTypeInput) &&
-      (report != nullptr) && (mSynthReportBuf != nullptr)) {
+  if ((mMtService != nullptr) && (mMtHandle != 0ULL) && (reportType == kIOHIDReportTypeInput) && (report != nullptr)) {
     IOByteCount rawLen = report->getLength ();
-    if ((rawLen >= 2u) && (rawLen <= 64u)) {
-      uint8_t raw[64];
-      if (report->readBytes (0u, raw, rawLen) == rawLen) {
-        if (raw[0] == mPtpInfo.inputReportId) {
-          if (mPtpLogCount < 4u) {
-            mPtpLogCount++;
-            IOLog ("AcUsbHidQuirks: PTP report#%u id=0x%02x len=%u bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
-                   mPtpLogCount, raw[0], static_cast<unsigned> (rawLen), raw[0], raw[1],
-                   (rawLen > 2u) ? raw[2] : 0u, (rawLen > 3u) ? raw[3] : 0u, (rawLen > 4u) ? raw[4] : 0u,
-                   (rawLen > 5u) ? raw[5] : 0u, (rawLen > 6u) ? raw[6] : 0u, (rawLen > 7u) ? raw[7] : 0u);
-          }
-          uint64_t nowAbs = 0ULL;
-          uint64_t nowNs  = 0ULL;
-          clock_get_uptime (&nowAbs);
-          absolutetime_to_nanoseconds (nowAbs, &nowNs);
-
-          uint8_t  synth[2][ac_usbhid::kSynthPointerReportBytes] = {};
-          uint32_t outCnt = mPtpTranslator.ProcessReport (mPtpInfo, raw, rawLen, nowNs, synth);
-          IOReturn lastKr = kIOReturnSuccess;
-          uint8_t *dst    = static_cast<uint8_t *> (mSynthReportBuf->getBytesNoCopy ());
-          if (dst != nullptr) {
-            for (uint32_t i = 0u; i < outCnt; i++) {
-              memcpy (dst, synth[i], ac_usbhid::kSynthPointerReportBytes);
-              mSynthReportBuf->setLength (ac_usbhid::kSynthPointerReportBytes);
-              lastKr = IOUSBHostHIDDevice::handleReport (mSynthReportBuf, reportType, options);
-            }
-          }
-          return lastKr;
-        }
-        if ((raw[0] != 0x02u) && (mOtherLogCount < 4u)) {
-          mOtherLogCount++;
-          IOLog ("AcUsbHidQuirks: non-kbd report#%u on %04x:%04x if=%u id=0x%02x len=%u b1=%02x b2=%02x b3=%02x b4=%02x\n",
-                 mOtherLogCount, mVid, mPid, mIfNum, raw[0], static_cast<unsigned> (rawLen),
-                 (rawLen > 1u) ? raw[1] : 0u, (rawLen > 2u) ? raw[2] : 0u, (rawLen > 3u) ? raw[3] : 0u,
-                 (rawLen > 4u) ? raw[4] : 0u);
-        }
+    if ((rawLen >= 2u) && (rawLen <= kMaxRawPtpReport)) {
+      uint8_t raw[kMaxRawPtpReport];
+      if ((report->readBytes (0u, raw, rawLen) == rawLen) && (raw[0] == mPtpInputId)) {
+        uint64_t nowAbs = 0ULL;
+        uint64_t nowNs  = 0ULL;
+        clock_get_uptime (&nowAbs);
+        absolutetime_to_nanoseconds (nowAbs, &nowNs);
+        return mMtService->callPlatformFunction (kAcMtFnHandleReport, false,
+                                                 reinterpret_cast<void *> (static_cast<uintptr_t> (mMtHandle)), raw,
+                                                 reinterpret_cast<void *> (static_cast<uintptr_t> (rawLen)),
+                                                 reinterpret_cast<void *> (static_cast<uintptr_t> (nowNs)));
       }
     }
   }
